@@ -13,7 +13,7 @@ This file implements text generation strategies for transformer language models:
 
 2. Beam Search: Maintains top-k most likely sequences at each step
    - Explores multiple possible sequences in parallel
-   - Often produces higher quality outputs than greedy search
+   - Ranks continuations by cumulative log probability
    - More computationally intensive
 
 3. Sampling with Filtering: Uses probabilistic sampling with constraints
@@ -247,6 +247,7 @@ class SequenceGenerator:
 
         return x, scores
 
+    @torch.no_grad()
     def generate_beam(
             self,
             x: torch.Tensor,
@@ -260,11 +261,9 @@ class SequenceGenerator:
             beam_width: Number of beams to use
             repeat_penalty: Penalty for repeated tokens
         Returns:
-            Tuple of tensors: (sequences, scores)
-             - sequences is of shape (batch_size, beam_width, sequence_length)
-             - scores is of shape (batch_size, beam_width)
-
-        Beam search is not required or graded.
+            Sequences of shape (batch_size, beam_width, sequence_length) and
+            cumulative continuation scores of shape (batch_size, beam_width),
+            ordered from highest to lowest score for each prompt.
         """
         # Add input validation
         x = self._prepare_input(x)
@@ -279,7 +278,44 @@ class SequenceGenerator:
         if repeat_penalty <= 0:
             raise ValueError("repeat_penalty must be > 0")
 
-        raise NotImplementedError("Beam search is not implemented")
+        batch_size, prompt_length = x.shape
+        sequences = x.unsqueeze(1)
+        scores = torch.zeros(batch_size, 1, device=x.device)
+        if prompt_length == self.max_length:
+            return sequences.repeat(1, beam_width, 1), scores.repeat(1, beam_width)
+
+        finished = torch.zeros_like(scores, dtype=torch.bool)
+        eos_id = self.tokenizer.eos_id
+
+        for _ in range(self.max_length - prompt_length):
+            prefix_length = sequences.size(-1)
+            # Score each current prefix once, including only one beam per prompt initially.
+            logits = self.score_fn(sequences.flatten(0, 1))
+            vocab_size = logits.size(-1)
+            logits = logits.reshape(batch_size, sequences.size(1), vocab_size)
+            if repeat_penalty != 1.0:
+                logits = self._apply_repeat_penalty(logits.clone(), sequences, repeat_penalty)
+            token_scores = torch.log_softmax(logits, dim=-1)
+
+            # An EOS extension preserves the score of a finished beam.
+            token_scores = token_scores.masked_fill(finished.unsqueeze(-1), -torch.inf)
+            token_scores[..., eos_id] = token_scores[..., eos_id].masked_fill(finished, 0.0)
+            if beam_width == 1:
+                best_token_scores, choices = token_scores.flatten(1).max(dim=1, keepdim=True)
+                scores = scores + best_token_scores
+            else:
+                candidate_scores = (scores.unsqueeze(-1) + token_scores).flatten(1)
+                scores, choices = candidate_scores.topk(beam_width, dim=1)
+
+            parents = choices.div(vocab_size, rounding_mode="floor")
+            next_tokens = choices.remainder(vocab_size)
+            prefixes = sequences.gather(1, parents.unsqueeze(-1).expand(-1, -1, prefix_length))
+            sequences = torch.cat((prefixes, next_tokens.unsqueeze(-1)), dim=-1)
+            finished = finished.gather(1, parents) | (next_tokens == eos_id)
+            if finished.all():
+                break
+
+        return sequences, scores
 
     def generate_sample(
             self,
