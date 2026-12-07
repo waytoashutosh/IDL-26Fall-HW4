@@ -37,21 +37,27 @@ class SFTDataset(Dataset):
 
     def _make_example(self, prompt, answer):
         """Return shifted input_ids and labels; supervise response and EOS only."""
-        # TODO: Join prompt, response, and EOS. Shift once for next-token prediction.
         # The first response target sits at index len(prompt) - 1.
-        raise NotImplementedError("Complete _make_example")
+        tokens = torch.tensor([*prompt, *answer, self.tokenizer.eos_id], dtype=torch.long)
+        labels = tokens[1:].clone()
+        labels[:len(prompt) - 1] = -100
+        return {"input_ids": tokens[:-1], "labels": labels}
 
     def __len__(self):
-        # TODO: Return the number of prompt/response pairs.
-        raise NotImplementedError("Complete __len__")
+        return len(self.examples)
 
     def __getitem__(self, index):
-        # TODO: Return one example without allowing the caller to alter stored tensors.
-        raise NotImplementedError("Complete __getitem__")
+        return {name: tensor.clone() for name, tensor in self.examples[index].items()}
 
     def collate_fn(self, examples):
         """Right-pad inputs with EOS, and labels with -100 (not EOS)."""
         if not examples:
             raise ValueError("Cannot collate an empty batch")
-        # TODO: Pad each field to the longest example in this batch.
-        raise NotImplementedError("Complete collate_fn")
+        inputs = [example["input_ids"] for example in examples]
+        labels = [example["labels"] for example in examples]
+        return {
+            "input_ids": pad_sequence(
+                inputs, batch_first=True, padding_value=self.tokenizer.eos_id
+            ),
+            "labels": pad_sequence(labels, batch_first=True, padding_value=-100),
+        }

@@ -1,5 +1,6 @@
 """Low-rank adaptation of P1 attention projections."""
 import math
+from collections.abc import Sequence
 from pathlib import Path
 import torch
 from torch import nn
@@ -22,13 +23,15 @@ class LoRALinear(nn.Module):
             raise ValueError("Require positive alpha and 0 <= dropout < 1")
         self.base, self.rank, self.alpha = base, rank, float(alpha)
         self.dropout = nn.Dropout(dropout)
-        # TODO: Create trainable A and B on the base weight's device and dtype.
-        # Initialize A, zero B, and freeze the original projection.
-        raise NotImplementedError("Complete LoRALinear.__init__")
+        self.lora_A = nn.Parameter(base.weight.new_empty((rank, base.in_features)))
+        self.lora_B = nn.Parameter(base.weight.new_zeros((base.out_features, rank)))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+        self.base.requires_grad_(False)
 
     def forward(self, x):
-        # TODO: Add the scaled low-rank update to the original linear output.
-        raise NotImplementedError("Complete LoRALinear.forward")
+        low_rank = F.linear(self.dropout(x), self.lora_A)
+        update = F.linear(low_rank, self.lora_B)
+        return self.base(x) + (self.alpha / self.rank) * update
 
 
 def inject_lora(model, *, rank, alpha, dropout, targets=("q_proj", "v_proj")):
@@ -38,9 +41,43 @@ def inject_lora(model, *, rank, alpha, dropout, targets=("q_proj", "v_proj")):
     """
     if any(isinstance(m, LoRALinear) for m in model.modules()):
         raise ValueError("LoRA is already installed")
-    # TODO: Find nn.Linear leaves whose names match targets; reject any unmatched target.
-    # Build replacements before modifying the model. Freeze base parameters.
-    raise NotImplementedError("Complete inject_lora")
+    if (
+        not isinstance(targets, Sequence)
+        or isinstance(targets, str)
+        or not targets
+        or any(not isinstance(target, str) or not target.strip() for target in targets)
+    ):
+        raise ValueError("targets must be a nonempty sequence of projection names")
+    target_names = set(targets)
+    projections = {
+        name: module
+        for name, module in model.named_modules()
+        if isinstance(module, nn.Linear) and name.rpartition(".")[2] in target_names
+    }
+    matched = {name.rpartition(".")[2] for name in projections}
+    if missing := target_names - matched:
+        raise ValueError(f"No linear projections found for: {', '.join(sorted(missing))}")
+
+    # Wrapping a projection freezes it. Restore its gradient flags if staging fails.
+    grad_flags = {
+        parameter: parameter.requires_grad
+        for module in projections.values()
+        for parameter in module.parameters()
+    }
+    try:
+        replacements = {
+            name: LoRALinear(module, rank, alpha, dropout).train(module.training)
+            for name, module in projections.items()
+        }
+    except Exception:
+        for parameter, requires_grad in grad_flags.items():
+            parameter.requires_grad_(requires_grad)
+        raise
+
+    model.requires_grad_(False)
+    for name, replacement in replacements.items():
+        model.set_submodule(name, replacement)
+    return list(replacements)
 
 
 def _adapter_config(model):
